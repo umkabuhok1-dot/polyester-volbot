@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polyester Testnet Volume Bot</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tweetnacl/1.0.3/nacl.min.js"></script>
+<style>
+  body { font-family: monospace; max-width: 720px; margin: 20px auto; padding: 0 12px; background:#111; color:#ddd; }
+  input, select, button { font-family: monospace; padding: 6px; margin: 4px 0; width: 100%; box-sizing: border-box; background:#222; color:#ddd; border:1px solid #444; }
+  button { background:#2a6; color:#fff; cursor:pointer; font-weight:bold; }
+  button.stop { background:#a22; }
+  #log { white-space: pre-wrap; background:#000; border:1px solid #444; padding:10px; height: 320px; overflow-y: auto; font-size: 12px; }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  #stats { font-size: 15px; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h2>Polyester Testnet — Volume Bot</h2>
+<p>Keys stay in this page only. Nothing is sent anywhere except signed Polyester API calls.</p>
+<label>API Key ID (ak_...)</label>
+<input id="keyId" type="text" placeholder="ak_..." autocomplete="off">
+<label>Private Key (64 hex)</label>
+<input id="privKey" type="password" placeholder="64 hex chars" autocomplete="off">
+<label>Subaccount ID (optional, blank = Main Account)</label>
+<input id="subId" type="text" placeholder="e.g. T6BkcvES4Uo" autocomplete="off">
+<div class="row">
+  <div><label>Pair (symbol)</label><input id="pair" type="text" value="BTC-USDT"></div>
+  <div><label>Size per leg (USDT notional)</label><input id="size" type="number" value="50" min="1"></div>
+</div>
+<div class="row">
+  <div><label>Delay between legs (ms)</label><input id="delay" type="number" value="800" min="100"></div>
+  <div><label>Max round trips (0 = unlimited)</label><input id="maxTrips" type="number" value="0" min="0"></div>
+</div>
+<button id="startBtn" onclick="startBot()">START VOLUME BOT</button>
+<button id="stopBtn" class="stop" onclick="stopBot()" disabled>STOP</button>
+<div id="stats">—</div>
+<div id="log"></div>
+<script>
+const API = "https://api.testnet.polyester.com";
+let running = false, keyId="", privBytes=null, subId="";
+let trips=0, volume=0, fills=0, errors=0, lastPrice=0;
+let symbolId=0, tick=0, step=0, minNotional=0, baseAsset="", quoteAsset="";
+
+function log(msg){ const el=document.getElementById('log'); el.textContent += "["+new Date().toISOString().substr(11,8)+"] "+msg+"\n"; el.scrollTop = el.scrollHeight; }
+function stats(){ document.getElementById('stats').textContent =
+  `Round trips: ${trips} | Fills: ${fills} | Volume: $${volume.toFixed(2)} | Errors: ${errors} | Last price: ${lastPrice}`; }
+function hexToBytes(h){ const b=new Uint8Array(h.length/2); for(let i=0;i<b.length;i++) b[i]=parseInt(h.substr(i*2,2),16); return b; }
+function bytesToHex(b){ return Array.from(b).map(x=>x.toString(16).padStart(2,'0')).join(''); }
+async function sha256hex(data){ const d = await crypto.subtle.digest('SHA-256', data); return bytesToHex(new Uint8Array(d)); }
+
+async function signedFetch(method, path, query, bodyObj){
+  const ts = String(Date.now());
+  const recvWindow = "15000";
+  const bodyStr = bodyObj ? JSON.stringify(bodyObj) : "";
+  const bodyBytes = new TextEncoder().encode(bodyStr);
+  const bodyHash = await sha256hex(bodyBytes);
+  const q = query || "";
+  // canonical: timestamp, recv-window, method, path, query, body-sha256
+  const canon = [ts, recvWindow, method.toUpperCase(), path, q, bodyHash].join("\n");
+  const sig = nacl.sign.detached(new TextEncoder().encode(canon), privBytes);
+  const headers = {
+    "X-API-KEY-ID": keyId,
+    "X-API-TIMESTAMP": ts,
+    "X-API-SIGNATURE": bytesToHex(sig),
+    "X-API-RECV-WINDOW": recvWindow,
+    "Content-Type": "application/json"
+  };
+  const url = API + path + (q ? "?" + q : "");
+  const res = await fetch(url, { method, headers, body: bodyObj ? bodyStr : undefined });
+  const text = await res.text();
+  let json = null; try { json = JSON.parse(text); } catch(e){}
+  return { status: res.status, json, text };
+}
+
+async function getServerTime(){
+  const r = await fetch(API + "/v1/time");
+  const j = await r.json();
+  return Number(j.serverTimeMs);
+}
+
+async function getMarkets(){
+  // public spot markets overview
+  const r = await fetch(API + "/v1/spot/markets/overview?limit=100");
+  const j = await r.json();
+  return j;
+}
+
+async function getBalances(){
+  const q = subId ? ("subaccountId=" + encodeURIComponent(subId)) : "";
+  const r = await signedFetch("GET", "/v1/balances", q, null);
+  return r;
+}
+
+async function placeOrder(side, qty){
+  const body = {
+    symbolId: symbolId,
+    side: side,
+    execution: { type: "market_ioc" },
+    qty: String(qty),
+    clientOrderId: "vol-" + Date.now() + "-" + Math.floor(Math.random()*1e6)
+  };
+  if (subId) body.subaccountId = subId;
+  const r = await signedFetch("POST", "/v1/orders", "", body);
+  return r;
+}
+
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+
+async function startBot(){
+  keyId = document.getElementById('keyId').value.trim();
+  const privHex = document.getElementById('privKey').value.trim();
+  subId = document.getElementById('subId').value.trim();
+  const pair = document.getElementById('pair').value.trim();
+  const sizeUsdt = parseFloat(document.getElementById('size').value) || 50;
+  const delayMs = parseInt(document.getElementById('delay').value) || 800;
+  const maxTrips = parseInt(document.getElementById('maxTrips').value) || 0;
+  if (!keyId || !privHex || privHex.length !== 64){ log("ERR: need key id + 64-hex private key"); return; }
+  const seed = hexToBytes(privHex);
+  const kp = nacl.sign.keyPair.fromSeed(seed);
+  privBytes = kp.secretKey; // 64 bytes (seed+pub)
+  running = true;
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('stopBtn').disabled = false;
+  log("Starting. Pair=" + pair + " size=$" + sizeUsdt + " delay=" + delayMs + "ms sub=" + (subId||"(main)"));
+  try {
+    const t = await getServerTime();
+    log("Server time: " + new Date(t).toISOString());
+    const mk = await getMarkets();
+    const list = (mk.markets || mk.data || mk.items || []);
+    log("Markets found: " + list.length);
+    let m = null;
+    for (const x of list){
+      const sym = (x.symbol || x.pair || x.name || "");
+      if (sym.toUpperCase() === pair.toUpperCase()){ m = x; break; }
+    }
+    if (!m){ log("ERR: pair " + pair + " not in market overview. First few: " + JSON.stringify(list.slice(0,3)).substr(0,400)); running=false; return; }
+    symbolId = Number(m.symbolId || m.id);
+    tick = parseFloat(m.tickSize || m.tick || "0");
+    step = parseFloat(m.quantityStep || m.stepSize || m.step || "0");
+    minNotional = parseFloat(m.minNotional || m.minimumNotional || "0");
+    baseAsset = m.baseAsset || m.base || "";
+    quoteAsset = m.quoteAsset || m.quote || "";
+    log("Pair: " + pair + " symbolId=" + symbolId + " tick=" + tick + " step=" + step + " minNotional=" + minNotional);
+    const b = await getBalances();
+    log("Balances status " + b.status + ": " + (b.text||"").substr(0,500));
+    // trading loop
+    while (running && (maxTrips===0 || trips < maxTrips)){
+      // get last price from market overview (refresh cheaply via balances? use ticker via overview again)
+      // Use a fresh market snapshot for price
+      let price = lastPrice;
+      try {
+        const mk2 = await getMarkets();
+        const list2 = (mk2.markets || mk2.data || mk2.items || []);
+        for (const x of list2){ const sym=(x.symbol||x.pair||x.name||""); if (sym.toUpperCase()===pair.toUpperCase()){ price = parseFloat(x.lastPrice || x.price || x.markPrice || "0") || price; break; } }
+      } catch(e){}
+      if (!price || price <= 0){ log("ERR: no price, waiting"); await sleep(2000); continue; }
+      lastPrice = price;
+      // qty = sizeUsdt / price, rounded down to step
+      let qty = sizeUsdt / price;
+      if (step > 0) qty = Math.floor(qty / step) * step;
+      if (qty <= 0){ log("ERR: qty rounds to 0, increase size"); await sleep(2000); continue; }
+      const notional = qty * price;
+      if (minNotional > 0 && notional < minNotional){ log("ERR: notional $" + notional.toFixed(2) + " < min $" + minNotional + ", increase size"); await sleep(2000); continue; }
+      // BUY then SELL (one round trip)
+      const buy = await placeOrder("buy", qty);
+      if (buy.status !== 200 && buy.status !== 201){ errors++; log("BUY ERR " + buy.status + ": " + (buy.text||"").substr(0,300)); await sleep(2000); continue; }
+      fills++;
+      volume += notional;
+      log("BUY filled qty=" + qty + " @~$" + price + " notional=$" + notional.toFixed(2));
+      await sleep(delayMs);
+      if (!running) break;
+      const sell = await placeOrder("sell", qty);
+      if (sell.status !== 200 && sell.status !== 201){ errors++; log("SELL ERR " + sell.status + ": " + (sell.text||"").substr(0,300)); await sleep(2000); continue; }
+      fills++;
+      volume += notional;
+      trips++;
+      log("SELL filled qty=" + qty + " @~$" + price + " notional=$" + notional.toFixed(2) + " | trips=" + trips + " vol=$" + volume.toFixed(2));
+      stats();
+      await sleep(delayMs);
+    }
+  } catch(e){
+    errors++;
+    log("FATAL: " + (e && e.message ? e.message : e));
+  }
+  running = false;
+  document.getElementById('startBtn').disabled = false;
+  document.getElementById('stopBtn').disabled = true;
+  log("Stopped. trips=" + trips + " volume=$" + volume.toFixed(2) + " fills=" + fills + " errors=" + errors);
+  stats();
+}
+function stopBot(){ running = false; log("Stop requested..."); }
+</script>
+</body>
+</html>
