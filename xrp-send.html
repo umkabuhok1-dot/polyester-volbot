@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>XRPL Testnet — Send tagged payment</title>
+<script src="https://unpkg.com/xrpl@4.2.0/build/xrpl.js"></script>
+<style>
+  body { font-family: sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  label { display: block; margin: 12px 0 4px; font-weight: bold; }
+  input { width: 100%; padding: 8px; font-size: 15px; box-sizing: border-box; }
+  button { margin-top: 16px; padding: 12px 24px; font-size: 16px; cursor: pointer; }
+  #status { margin-top: 20px; padding: 12px; border: 1px solid #999; white-space: pre-wrap; word-break: break-word; min-height: 60px; }
+</style>
+</head>
+<body>
+<h1>XRPL Testnet — Send tagged payment</h1>
+<p>Sends XRP from a throwaway faucet wallet to a Polyester deposit address, <b>with</b> the destination tag.</p>
+<label for="seed">Sender seed (faucet wallet)</label>
+<input id="seed" type="text" autocomplete="off" placeholder="sEd...">
+<label for="dest">Destination address</label>
+<input id="dest" type="text" value="rLMMUE46iQJVc7YasQT1DZubisujYhrASD">
+<label for="amount">Amount (XRP)</label>
+<input id="amount" type="text" value="50">
+<label for="tag">Destination tag</label>
+<input id="tag" type="text" value="2598149213">
+<button id="send">Send payment</button>
+<div id="status">Ready. Fill the seed, then press Send.</div>
+<script>
+const $ = id => document.getElementById(id);
+$('send').addEventListener('click', async () => {
+  const status = $('status');
+  const log = m => { status.textContent += '\n' + m; };
+  status.textContent = 'Connecting to wss://s.altnet.rippletest.net:51233 ...';
+  try {
+    const client = new xrpl.Client('wss://s.altnet.rippletest.net:51233');
+    await client.connect();
+    log('Connected. Ledger: ' + (await client.getLedgerIndex()));
+    const wallet = xrpl.Wallet.fromSeed($('seed').value.trim());
+    log('Sender: ' + wallet.address);
+    const payment = {
+      TransactionType: 'Payment',
+      Account: wallet.address,
+      Destination: $('dest').value.trim(),
+      Amount: xrpl.xrpToDrops($('amount').value.trim()),
+      DestinationTag: parseInt($('tag').value.trim(), 10)
+    };
+    log('Submitting ' + $('amount').value.trim() + ' XRP to ' + payment.Destination + ' tag ' + payment.DestinationTag + ' ...');
+    const result = await client.submitAndWait(payment, { wallet });
+    const tx = result.result;
+    log('RESULT: ' + (tx.meta ? tx.meta.TransactionResult : JSON.stringify(tx)));
+    log('TX HASH: ' + tx.hash);
+    log('Explorer: https://testnet.xrpl.org/transactions/' + tx.hash);
+    await client.disconnect();
+    log('Done.');
+  } catch (e) {
+    log('ERROR: ' + (e && e.message ? e.message : e));
+  }
+});
+</script>
+</body>
+</html>
