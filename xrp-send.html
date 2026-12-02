@@ -3,7 +3,6 @@
 <head>
 <meta charset="utf-8">
 <title>XRPL Testnet — Send tagged payment</title>
-<script src="https://unpkg.com/xrpl@4.2.0/build/xrpl.js"></script>
 <style>
   body { font-family: sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
   label { display: block; margin: 12px 0 4px; font-weight: bold; }
@@ -11,6 +10,29 @@
   button { margin-top: 16px; padding: 12px 24px; font-size: 16px; cursor: pointer; }
   #status { margin-top: 20px; padding: 12px; border: 1px solid #999; white-space: pre-wrap; word-break: break-word; min-height: 60px; }
 </style>
+<script>
+  // Load xrpl.js from unpkg, fall back to jsdelivr if it fails.
+  function loadXrpl(src, next) {
+    var s = document.createElement('script');
+    s.src = src;
+    s.onload = function () { if (typeof xrpl === 'undefined' && next) next(); };
+    s.onerror = function () { if (next) next(); };
+    document.head.appendChild(s);
+  }
+  loadXrpl('https://unpkg.com/xrpl@4.2.0/build/xrpl-latest-min.js', function () {
+    loadXrpl('https://cdn.jsdelivr.net/npm/xrpl@4.2.0/build/xrpl-latest-min.js', null);
+  });
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var st = document.getElementById('status');
+      if (typeof xrpl !== 'undefined') {
+        st.textContent = 'xrpl.js loaded. Ready. Fill the seed, then press Send.';
+      } else {
+        st.textContent = 'WARNING: xrpl.js did NOT load from the CDN. Do not press Send yet — reload the page.';
+      }
+    }, 3000);
+  });
+</script>
 </head>
 <body>
 <h1>XRPL Testnet — Send tagged payment</h1>
@@ -24,12 +46,20 @@
 <label for="tag">Destination tag</label>
 <input id="tag" type="text" value="2598149213">
 <button id="send">Send payment</button>
-<div id="status">Ready. Fill the seed, then press Send.</div>
+<div id="status">Loading xrpl.js ...</div>
 <script>
 const $ = id => document.getElementById(id);
 $('send').addEventListener('click', async () => {
   const status = $('status');
   const log = m => { status.textContent += '\n' + m; };
+  // Wait up to 15s for the xrpl library to appear (CDN may be slow).
+  for (let i = 0; i < 30 && typeof xrpl === 'undefined'; i++) {
+    await new Promise(r => setTimeout(r, 500));
+  }
+  if (typeof xrpl === 'undefined') {
+    status.textContent = 'ERROR: xrpl is not defined — the xrpl.js library did not load from the CDN. Reload the page and try again.';
+    return;
+  }
   status.textContent = 'Connecting to wss://s.altnet.rippletest.net:51233 ...';
   try {
     const client = new xrpl.Client('wss://s.altnet.rippletest.net:51233');
