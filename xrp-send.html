@@ -11,7 +11,7 @@
   #status { margin-top: 20px; padding: 12px; border: 1px solid #999; white-space: pre-wrap; word-break: break-word; min-height: 60px; }
 </style>
 <script>
-  // Load xrpl.js from unpkg, fall back to jsdelivr if it fails.
+  // Load xrpl.js (used ONLY for offline signing/encoding — no WebSocket needed).
   function loadXrpl(src, next) {
     var s = document.createElement('script');
     s.src = src;
@@ -36,7 +36,7 @@
 </head>
 <body>
 <h1>XRPL Testnet — Send tagged payment</h1>
-<p>Sends XRP from a throwaway faucet wallet to a Polyester deposit address, <b>with</b> the destination tag.</p>
+<p>Sends XRP from a throwaway faucet wallet to a Polyester deposit address, <b>with</b> the destination tag. Uses plain HTTPS JSON-RPC (no WebSocket).</p>
 <label for="seed">Sender seed (faucet wallet)</label>
 <input id="seed" type="text" autocomplete="off" placeholder="sEd...">
 <label for="dest">Destination address</label>
@@ -49,10 +49,27 @@
 <div id="status">Loading xrpl.js ...</div>
 <script>
 const $ = id => document.getElementById(id);
+const RPCS = ['https://testnet.xrpl-rpc.com', 'https://api.xrpl.to/v1/testnet/rpc'];
+async function rpc(method, params) {
+  let lastErr = null;
+  for (const url of RPCS) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method, params })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' from ' + url);
+      const data = await res.json();
+      if (data.error) throw new Error('RPC error from ' + url + ': ' + JSON.stringify(data.error));
+      return data.result;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('all RPC endpoints failed');
+}
 $('send').addEventListener('click', async () => {
   const status = $('status');
   const log = m => { status.textContent += '\n' + m; };
-  // Wait up to 15s for the xrpl library to appear (CDN may be slow).
   for (let i = 0; i < 30 && typeof xrpl === 'undefined'; i++) {
     await new Promise(r => setTimeout(r, 500));
   }
@@ -60,28 +77,51 @@ $('send').addEventListener('click', async () => {
     status.textContent = 'ERROR: xrpl is not defined — the xrpl.js library did not load from the CDN. Reload the page and try again.';
     return;
   }
-  status.textContent = 'Connecting to wss://s.altnet.rippletest.net:51233 ...';
+  status.textContent = 'Talking to XRPL testnet over HTTPS JSON-RPC ...';
   try {
-    const client = new xrpl.Client('wss://s.altnet.rippletest.net:51233');
-    await client.connect();
-    log('Connected. Ledger: ' + (await client.getLedgerIndex()));
     const wallet = xrpl.Wallet.fromSeed($('seed').value.trim());
     log('Sender: ' + wallet.address);
-    const payment = {
+    const info = await rpc('account_info', [{ account: wallet.address, ledger_index: 'validated' }]);
+    const seq = info.account_data.Sequence;
+    const ledgerNow = info.ledger_current_index;
+    log('Sequence: ' + seq + ', ledger: ' + ledgerNow);
+    const feeRes = await rpc('fee', [{}]);
+    const fee = (feeRes.drops && feeRes.drops.open_ledger_fee) || '12';
+    log('Fee (drops): ' + fee);
+    const tx = {
       TransactionType: 'Payment',
       Account: wallet.address,
       Destination: $('dest').value.trim(),
       Amount: xrpl.xrpToDrops($('amount').value.trim()),
-      DestinationTag: parseInt($('tag').value.trim(), 10)
+      DestinationTag: parseInt($('tag').value.trim(), 10),
+      Fee: String(fee),
+      Sequence: seq,
+      LastLedgerSequence: ledgerNow + 20
     };
-    log('Submitting ' + $('amount').value.trim() + ' XRP to ' + payment.Destination + ' tag ' + payment.DestinationTag + ' ...');
-    const result = await client.submitAndWait(payment, { wallet });
-    const tx = result.result;
-    log('RESULT: ' + (tx.meta ? tx.meta.TransactionResult : JSON.stringify(tx)));
-    log('TX HASH: ' + tx.hash);
-    log('Explorer: https://testnet.xrpl.org/transactions/' + tx.hash);
-    await client.disconnect();
-    log('Done.');
+    const signed = wallet.sign(tx);
+    log('Signed. Submitting ' + $('amount').value.trim() + ' XRP to ' + tx.Destination + ' tag ' + tx.DestinationTag + ' ...');
+    const sub = await rpc('submit', [{ tx_blob: signed.tx_blob }]);
+    log('Submit engine_result: ' + sub.engine_result + ' (code ' + sub.engine_result_code + ')');
+    const hash = (sub.tx_json && sub.tx_json.hash) || signed.hash;
+    log('TX HASH: ' + hash);
+    log('Explorer: https://testnet.xrpl.org/transactions/' + hash);
+    if (sub.engine_result !== 'tesSUCCESS' && sub.engine_result !== 'terQUEUED') {
+      log('Submit did not succeed; not waiting for validation.');
+      return;
+    }
+    log('Waiting for validation ...');
+    for (let i = 0; i < 15; i++) {
+      await new Promise(r => setTimeout(r, 4000));
+      try {
+        const t = await rpc('tx', [{ transaction: hash }]);
+        if (t.validated) {
+          log('RESULT: ' + (t.meta ? t.meta.TransactionResult : 'validated'));
+          log('Done.');
+          return;
+        }
+      } catch (e) { /* keep waiting */ }
+    }
+    log('RESULT: submitted but not confirmed validated within ~60s. Check the explorer link above.');
   } catch (e) {
     log('ERROR: ' + (e && e.message ? e.message : e));
   }
