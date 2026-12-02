@@ -83,7 +83,22 @@ $('send').addEventListener('click', async () => {
     log('Sender: ' + wallet.address);
     const info = await rpc('account_info', [{ account: wallet.address, ledger_index: 'validated' }]);
     const seq = info.account_data.Sequence;
-    const ledgerNow = info.ledger_current_index;
+    // Current validated ledger index (needed for LastLedgerSequence).
+    // account_info's ledger_current_index is not always present, so fall back
+    // to the `ledger` method, then to server_info.
+    let ledgerNow = info.ledger_current_index;
+    if (typeof ledgerNow !== 'number') {
+      try {
+        const led = await rpc('ledger', [{ ledger_index: 'validated', transactions: false, expand: false }]);
+        ledgerNow = led.ledger_index;
+      } catch (e) { ledgerNow = null; }
+    }
+    if (typeof ledgerNow !== 'number') {
+      try {
+        const si = await rpc('server_info', [{}]);
+        ledgerNow = si.info && si.info.validated_ledger && si.info.validated_ledger.seq;
+      } catch (e) { ledgerNow = null; }
+    }
     log('Sequence: ' + seq + ', ledger: ' + ledgerNow);
     const feeRes = await rpc('fee', [{}]);
     const fee = (feeRes.drops && feeRes.drops.open_ledger_fee) || '12';
@@ -95,9 +110,9 @@ $('send').addEventListener('click', async () => {
       Amount: xrpl.xrpToDrops($('amount').value.trim()),
       DestinationTag: parseInt($('tag').value.trim(), 10),
       Fee: String(fee),
-      Sequence: seq,
-      LastLedgerSequence: ledgerNow + 20
+      Sequence: seq
     };
+    if (typeof ledgerNow === 'number') tx.LastLedgerSequence = ledgerNow + 20;
     const signed = wallet.sign(tx);
     log('Signed. Submitting ' + $('amount').value.trim() + ' XRP to ' + tx.Destination + ' tag ' + tx.DestinationTag + ' ...');
     const sub = await rpc('submit', [{ tx_blob: signed.tx_blob }]);
